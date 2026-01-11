@@ -1,0 +1,2098 @@
+// MDHIN Eligibility Worker — schema-safe for members + eligibility_holds
+// Supports:
+// - GET  */check?member_id=...              -> eligibility + benefits
+// - POST */check { member_id }             -> eligibility + benefits
+// - GET  */holds?member_id=...&include_expired=true|false
+// - POST */hold { member_id, hold_type }   -> VISIT | LAB | PGX | HEARING
+// - POST */commit { id|reference_id|eligibility_confirmation_id, note?, care_plan_code?, care_plan_label? }
+// - POST */release { id|reference_id|eligibility_confirmation_id }
+//
+// PLUS:
+// - GET */plans       -> plan catalog for admin UI dropdown (RxDirectCare plans)
+// - GET */care-plans  -> care plan catalog for admin UI dropdown (DB-backed)
+// - GET/POST */member -> admin member get/upsert (ADMIN_API_KEY)
+// - POST */login      -> DB users session token
+// - GET  */me         -> validate session token
+// - GET  */encounters -> list encounters (session auth), optional member_id
+// - GET  */encounter?id=... -> encounter by id (session auth)
+// - GET  */health
+// - GET  */db-fingerprint (diagnostic)
+//
+// Availability = total - used - ACTIVE holds
+
+function normalizeCarePlansFromMember(member) {
+  const cpd = member?.care_plan_data;
+
+  const arr = Array.isArray(cpd) ? cpd
+            : (cpd && typeof cpd === "object") ? [cpd]
+            : [];
+
+  return arr.map(cp => {
+    const snomed = cp.snomed ?? cp.code ?? null;
+    const code = cp.code ?? cp.snomed ?? null;
+    const label = cp.label ?? cp.name ?? cp.display ?? code ?? snomed ?? null;
+    return { code, label, snomed };
+  });
+}
+async function handleBinTransaction(env, parsed, opts = {}) {
+  const { precheck = false } = opts;
+  const header = parsed?.header;
+  const segment = parsed?.segment;
+  const insurance = segment?.insurance;
+const claim = segment?.claim;
+// ---- Normalize "simple" payloads into NCPDP-like fields ----
+const psid_simple  = String(parsed?.product_service_id || "").trim();
+const units_simple = Number(parsed?.units ?? 1);
+
+// Use claim values if present, otherwise fall back to top-level
+const claim2 = {
+  ...(claim || {}),
+  product_service_id: String(claim?.product_service_id || psid_simple || "").trim(),
+  quantity_dispensed: Number.isFinite(Number(claim?.quantity_dispensed))
+    ? Number(claim?.quantity_dispensed)
+    : (Number.isFinite(units_simple) ? units_simple : 1),
+};
+
+const member_id =
+  String(parsed?.member_id || parsed?.memberId || "").trim() ||
+  String(insurance?.cardholder_id || "").trim();
+
+if (!member_id) {
+  return jsonErr(400, "Missing member_id (or segment.insurance.cardholder_id)");
+}
+
+  const units = Number(claim2?.quantity_dispensed ?? 1);
+  if (!Number.isFinite(units) || units <= 0) {
+    return jsonErr(400, "Invalid segment.claim.quantity_dispensed");
+  }
+
+  const dos = header?.date_of_service;
+  const date_of_service =
+    typeof dos === "string" && dos.length === 8
+      ? `${dos.slice(0, 4)}-${dos.slice(4, 6)}-${dos.slice(6, 8)}`
+      : null;
+
+  const provider_id =
+    String(parsed?.provider_id || parsed?.providerId || "").trim() ||
+    String(header?.service_provider_id || "").trim();
+
+  if (!provider_id) {
+    return jsonErr(400, "Missing provider_id");
+  }
+// If this is a precheck endpoint, do NOT create a hold.
+// Just return whether it's payable based on current availability.
+if (precheck) {
+  // you already determined hold_type ("VISIT"/"LAB"/"PGX"/"HEARING")
+  // and you should already know if available > 0
+
+ if (precheck) {
+  if (available <= 0) {
+    return jsonOk({
+      ok: true,
+      payable: false,
+      status: "DENIED",
+      message: denyMessage || "Not eligible",
+      denial_code: denyCode || "B01",
+      member_id,
+      service_code: hold_type,
+      reference_id: `MDHIN_${crypto.randomUUID().slice(0, 8)}`
+    });
+  }
+
+  return jsonOk({
+    ok: true,
+    payable: true,
+    status: "ELIGIBLE",
+    message: "Eligible",
+    member_id,
+    service_code: hold_type,
+    reference_id: `MDHIN_${crypto.randomUUID().slice(0, 8)}`
+  });
+}
+
+// ---- CREATE HOLD via mdhin_create_hold (REAL RPC) ----
+
+// Member display name
+const member_name =
+  `${String(segment?.patient?.patient_first_name || "").trim()} ${String(segment?.patient?.patient_last_name || "").trim()}`.trim() ||
+  `${String(insurance?.cardholder_first_name || "").trim()} ${String(insurance?.cardholder_last_name || "").trim()}`.trim() ||
+  member_id;
+  
+// units is already defined ABOVE — do NOT redeclare it here
+
+// BIN B1 -> VISIT
+// Map pseudo-NDC (product_service_id) to benefit bucket
+let psid_raw = parsed?.product_service_id ?? claim?.product_service_id ?? "";
+let psid = String(psid_raw).trim();
+psid = psid.replace(/\D+/g, "");
+psid = psid.padStart(11, "0").slice(-11);
+
+const SERVICE_BY_PSID = {
+  "99999000101": "VISIT",
+  "99999100101": "LAB",
+  "99999200101": "PGX",
+  "99999300101": "HEARING",
+};
+
+const hold_type = SERVICE_BY_PSID[psid] || "UNKNOWN";
+
+// HARD PROOF (temporary): echo mapping inputs so we know which code path is live
+// remove after confirmed
+// eslint-disable-next-line no-console
+console.log("BIN MAP DEBUG", { psid_raw, psid, hold_type });
+
+// Explicit unknown PSID guard (ONLY place we ever emit S02)
+if (hold_type === "UNKNOWN") {
+  return jsonOk({
+    ok: true,
+    payable: false,
+    status: "DENIED",
+    message: `Unknown product_service_id (${psid})`,
+    denial_code: "S02",
+    member_id,
+    service_code: "UNKNOWN",
+    reference_id: `MDHIN_${crypto.randomUUID().slice(0, 8)}`
+  });
+}
+
+// ---------------- PRECHECK (NO SIDE EFFECTS) ----------------
+// If you already have a "precheck" boolean earlier, keep using it.
+// This block should NOT have an "else" that returns Unknown product_service_id.
+if (precheck) {
+  const check = await handleEligibilityCheck(env, member_id);
+
+  if (!check || check.status !== "eligible") {
+    return jsonOk({
+      ok: true,
+      payable: false,
+      status: "DENIED",
+      message: check?.message || "Member not eligible",
+      denial_code: "M01",
+      member_id,
+      service_code: hold_type,
+      reference_id: `MDHIN_${crypto.randomUUID().slice(0, 8)}`
+    });
+  }
+
+  // Pull availability for the mapped bucket (VISIT/LAB/PGX/HEARING)
+  const benefits = Array.isArray(check.benefits) ? check.benefits : [];
+  const ht = String(hold_type).trim().toUpperCase();
+
+  const b = benefits.find(x =>
+    String(x?.service_code || "").trim().toUpperCase() === ht
+  );
+
+  const used = Number(b?.used || 0);
+  const limit = Number(b?.limit ?? b?.annual_limit ?? 0);
+  const available = Math.max(0, limit - used);
+
+  if (available <= 0) {
+    return jsonOk({
+      ok: true,
+      payable: false,
+      status: "DENIED",
+      message: `Benefit exhausted (no available ${hold_type})`,
+      denial_code: "B01",
+      member_id,
+      service_code: hold_type,
+      reference_id: `MDHIN_${crypto.randomUUID().slice(0, 8)}`
+    });
+  }
+
+  // Precheck success (do not create holds / no writes)
+  return jsonOk({
+    ok: true,
+    payable: true,
+    status: "ELIGIBLE",
+    message: "Eligible",
+    member_id,
+    service_code: hold_type,
+    reference_id: `MDHIN_${crypto.randomUUID().slice(0, 8)}`
+  });
+}
+// ---------------- END PRECHECK ----------------
+
+// ---- ADJUDICATION GUARD: deny if no availability ----
+const check = await handleEligibilityCheck(env, member_id);
+
+
+
+// member not found / ineligible
+if (!check || check.status !== "eligible") {
+  return jsonOk({
+    ok: true,
+    payable: false,
+    status: "DENIED",
+    message: check?.message || "Member not eligible",
+    denial_code: "M01",
+    member_id,
+    service_code: hold_type,
+    reference_id: `MDHIN_${crypto.randomUUID().slice(0, 8)}`
+  });
+}
+
+const ht = String(hold_type || "").trim().toUpperCase();
+
+const benefit = (check.benefits || []).find(b => {
+  const sc = String(b?.service_code || "").trim().toUpperCase();
+  const tl = String(b?.type_label || "").trim().toUpperCase();
+
+  // Match either the code ("VISIT") or the label ("VISITS")
+  if (sc === ht) return true;
+  if (ht === "VISIT" && tl === "VISITS") return true;
+  if (ht === "LAB" && (tl === "LAB / POCT" || tl === "LAB/POCT")) return true;
+
+  return false;
+});
+
+
+// not included / unknown service
+if (!benefit || benefit.included === false || benefit.available == null) {
+  return jsonOk({
+    ok: true,
+    payable: false,
+    status: "DENIED",
+    message: `Service not covered (${hold_type})`,
+    denial_code: "S01",
+    member_id,
+    service_code: hold_type,
+    reference_id: `MDHIN_${crypto.randomUUID().slice(0, 8)}`
+  });
+}
+
+// if you want to respect "units" (quantity_dispensed), deny when units exceed availability
+const avail = Number(benefit?.available ?? 0);
+if (avail < units) {
+  return jsonOk({
+    ok: true,
+    payable: false,
+    status: "DENIED",
+    message: `Benefit exhausted (no available ${hold_type})`,
+    denial_code: "B01",
+    member_id,
+    service_code: hold_type,
+    reference_id: `MDHIN_${crypto.randomUUID().slice(0, 8)}`
+  });
+}
+
+
+// org_id MUST come from env
+const org_id = "9b4e2c1a-7d9e-4c42-9c5b-3f6c7a2e8abc"; // your real org UUID
+
+
+// who created the hold
+const created_by = provider_id;
+
+// Notes for audit / traceability
+const notes = JSON.stringify({
+  source: "BIN",
+  date_of_service,
+  units,
+  header: {
+    bin_number: header?.bin_number,
+    transaction_code: header?.transaction_code,
+    processor_control_number: header?.processor_control_number,
+    service_provider_id: header?.service_provider_id
+  },
+  claim: {
+    prescription_service_reference_number: claim?.prescription_service_reference_number,
+    product_service_id: claim?.product_service_id,
+    quantity_dispensed: claim?.quantity_dispensed,
+    fill_number: claim?.fill_number
+  }
+});
+
+// CALL THE REAL RPC
+const hold = await supabaseRpcSafe(env, "mdhin_create_hold", {
+  p_member_id: member_id,
+  p_member_name: member_name,
+  p_hold_type: hold_type,
+  p_org_id: org_id,
+  p_created_by: created_by,
+  p_notes: notes
+});
+
+// ---- STEP 1: validate the hold ----
+await supabaseRpcSafe(env, "mdhin_validate_hold", {
+  p_hold_id: hold.data.id
+});
+
+// ---- STEP 2: fetch encounter created by trigger ----
+const encounter = await supabaseRpcSafe(env, "mdhin_get_encounter_for_hold", {
+  p_hold_id: hold.data.id
+});
+
+// If trigger hasn't produced an encounter yet, do NOT mark used
+if (!encounter?.data?.ok || encounter?.data?.found !== true) {
+  return jsonErr(500, "BIN transaction failed: encounter not created for hold");
+}
+
+// ---- STEP 3: mark hold used only after encounter exists ----
+await supabaseRpcSafe(env, "mdhin_mark_hold_used", {
+  p_hold_id: hold.data.id
+});
+
+
+
+/// ---- FINAL RESPONSE (canonical BIN adjudication) ----
+return jsonOk({
+  ok: true,
+  payable: true,
+  status: "PAID",
+  message: "Approved",
+  member_id,
+  service_code: hold_type,
+  reference_id: hold.data.id
+});
+} // ✅ CLOSE handleBinTransaction
+
+export default {
+  async fetch(request, env, ctx) {
+    return await fetchHandler(request, env, ctx);
+  }
+};
+
+async function fetchHandler(request, env, ctx) {
+  try {
+    const url = new URL(request.url);
+
+    if (request.method === "OPTIONS") return cors(new Response(null, { status: 204 }));
+
+    const path = normalizePath(url.pathname);
+    const lower = path.toLowerCase();
+
+    // ---- API version check (deploy verification) ----
+    if (lower === "/api/version") {
+      return cors(jsonOk({
+        ok: true,
+        version: "2026-01-09-planrules-mdhin"
+      }));
+    }
+
+    // Parse segments once, and route from segments (not substring checks)
+    const segs = lower.split("?")[0].split("/").filter(Boolean);
+    const last = segs[segs.length - 1] || "";
+
+    const allowedLast = new Set([
+      "plans",
+      "care-plans", "care_plans", "careplans",
+      "check", "verify", "status",
+      "holds",
+      "hold", "reserve",
+      "encounter", "encounters",
+      "billed-encounters",
+      "billed_encounters",
+      "paid",
+      "paid-encounters",
+      "release", "finalize",
+      "member", "members",
+      "health",
+      "commit", "consume", "use",
+      "db-fingerprint",
+      "login",
+      "me",
+    ]);
+
+    const looksLikeApi = segs.includes("api") || segs.includes("eligibility");
+    if (!looksLikeApi && !allowedLast.has(last)) {
+      return cors(jsonErr(404, "Not found"));
+    }
+
+    // catalogs (no member_id required)
+    const isPlansRoute = last === "plans";
+    const isCarePlansRoute = last === "care-plans" || last === "care_plans" || last === "careplans";
+    const isMemberRoute = last === "member" || last === "members" || segs.includes("member") || segs.includes("members");
+    const isLoginRoute = last === "login";
+    const isMeRoute = last === "me";
+    const isEncounterRoute = last === "encounter";
+    const isEncountersRoute = last === "encounters";
+
+    // BIN NCPDP-style transaction endpoint
+    const isBinTransactionRoute =
+      segs.length >= 3 &&
+      segs[0] === "api" &&
+      segs[1] === "bin" &&
+      (segs[2] === "transaction" || segs[2] === "eligibility");
+
+    const isBilledEncountersRoute =
+      last === "billed-encounters" ||
+      last === "billed_encounters" ||
+      last === "paid" ||
+      last === "paid-encounters";
+
+    const isHealthRoute = last === "health";
+
+    // core endpoints
+    const isHoldsRoute = last === "holds" || segs.includes("holds");
+    const isCommitRoute = last === "commit" || last === "consume" || last === "use" || segs.includes("commit") || segs.includes("consume") || segs.includes("use");
+    const isReleaseRoute = last === "release" || last === "finalize" || segs.includes("release") || segs.includes("finalize");
+    const isHoldRoute = last === "hold" || last === "reserve" || segs.includes("hold") || segs.includes("reserve");
+    const isCheckRoute = last === "check" || last === "verify" || last === "status" || segs.includes("check") || segs.includes("verify") || segs.includes("status");
+
+    // ---------------- GET ----------------
+    if (request.method === "GET") {
+      if (isHealthRoute) {
+        return cors(jsonOk({
+          status: "ok",
+          http_status: 200,
+          service: "mdhin-eligibility",
+          version: "mdhin-eligibility-worker-8.3-SRKEY-FIXED",
+          time: new Date().toISOString(),
+        }));
+      }
+
+      if (last === "db-fingerprint") {
+        const base = (env.SUPABASE_URL || "").replace(/\/$/, "");
+        const host = (() => { try { return new URL(base).host; } catch { return base || null; } })();
+
+        const res = await supabaseSelectSafe(env, "members", { select: "member_id", limit: 1 });
+
+        const rv25 = await supabaseSelectSafe(env, "members", {
+          select: "member_id,first_name,last_name,dob,plan_code,tier,effective_date,term_date",
+          filters: [["member_id", "eq", "rv25"]],
+          limit: 1,
+        });
+
+        return cors(jsonOk({
+          status: "ok",
+          http_status: 200,
+          endpoint: "db-fingerprint",
+          supabase_host: host,
+          has_supabase_url: Boolean(env.SUPABASE_URL),
+          has_service_role_key: Boolean(env.SUPABASE_SERVICE_ROLE_KEY),
+          has_anon_key: Boolean(env.SUPABASE_ANON_KEY),
+
+          members_select_ok: res.ok,
+          members_select_status: res.status,
+          members_select_error: res.ok ? null : res.text,
+
+          rv25_found: Boolean(rv25.ok && rv25.data && rv25.data[0]),
+          rv25_row: (rv25.ok && rv25.data && rv25.data[0]) ? rv25.data[0] : null,
+          rv25_error: rv25.ok ? null : rv25.text,
+        }));
+      }
+
+      if (isPlansRoute) {
+        const plans = [
+          { plan_code: "MDHIN RxDcT1",  plan_name: "RxDirectCare Tier 1",           tier: "T1"  },
+          { plan_code: "MDHIN RxDcT1e", plan_name: "RxDirectCare Tier 1 Enhanced",  tier: "T1e" },
+          { plan_code: "MDHIN RxDcT2",  plan_name: "RxDirectCare Tier 2",           tier: "T2"  },
+          { plan_code: "MDHIN RxDcT2e", plan_name: "RxDirectCare Tier 2 Enhanced", tier: "T2e" },
+        ];
+        return cors(jsonOk({ status: "ok", http_status: 200, plans }));
+      }
+
+      if (isCarePlansRoute) {
+        const care_plans = await getCarePlansFromDB(env);
+        return cors(new Response(JSON.stringify(care_plans, null, 2), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }));
+      }
+
+      const member_id = (url.searchParams.get("member_id") || "").trim();
+      if (!member_id) return cors(jsonErr(400, "member_id is required"));
+
+      const include_expired_param = url.searchParams.get("include_expired");
+      if (isHoldsRoute || include_expired_param !== null) {
+        const include_expired = String(include_expired_param || "").toLowerCase() === "true";
+        return cors(jsonOk(await handleGetHolds(env, member_id, include_expired)));
+      }
+
+      return cors(jsonOk(await handleEligibilityCheck(env, member_id)));
+    }
+
+    // ---------------- POST ----------------
+    if (request.method === "POST") {
+      const parsed = await readParamsSmart(request, url);
+
+      // BIN must run FIRST
+      if (isBinTransactionRoute) {
+        const isEligibility =
+          segs.length >= 3 &&
+          segs[0] === "api" &&
+          segs[1] === "bin" &&
+          segs[2] === "eligibility";
+
+        return cors(await handleBinTransaction(env, parsed, { precheck: isEligibility }));
+      }
+
+      return cors(jsonErr(400, "Invalid request body"));
+    }
+
+    return cors(jsonErr(405, "Method not allowed"));
+  } catch (e) {
+    return cors(jsonErr(500, `Worker error: ${e?.message || String(e)}`));
+  }
+}
+
+
+
+// -------------------- Plan normalization + mapping (DB canonical plan_id) --------------------
+
+function normalizePlan(raw) {
+  return String(raw || "")
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, ""); // strips spaces, hyphens, underscores, etc.
+}
+
+// Map ANY alias to your DB's canonical dashed plan_id
+const PLAN_ALIAS_TO_PLAN_ID = {
+  // Canonical (DB)
+  MDHINT1:  "MDHIN-T1",
+  MDHINT1E: "MDHIN-T1E",
+  MDHINT2:  "MDHIN-T2",
+  MDHINT2E: "MDHIN-T2E",
+
+  // Incoming “tier” aliases
+  MDHINTIER1RX:  "MDHIN-T1",
+  MDHINTIER1ERX: "MDHIN-T1E",
+  MDHINTIER2RX:  "MDHIN-T2",
+  MDHINTIER2ERX: "MDHIN-T2E",
+};
+
+const PLAN_ID_TO_PLAN_CODE = {
+  "MDHIN-T1":  "MDHIN RxDcT1",
+  "MDHIN-T1E": "MDHIN RxDcT1e",
+  "MDHIN-T2":  "MDHIN RxDcT2",
+  "MDHIN-T2E": "MDHIN RxDcT2e",
+};
+
+const PLAN_ID_TO_TIER = {
+  "MDHIN-T1":  "T1",
+  "MDHIN-T1E": "T1e",
+  "MDHIN-T2":  "T2",
+  "MDHIN-T2E": "T2e",
+};
+
+function resolvePlanId(rawPlan) {
+  const key = normalizePlan(rawPlan);
+  return PLAN_ALIAS_TO_PLAN_ID[key] || null;
+}
+
+function planCodeFromPlanId(plan_id) {
+  return PLAN_ID_TO_PLAN_CODE[String(plan_id || "").trim().toUpperCase()] || null;
+}
+
+function tierFromPlanId(plan_id) {
+  return PLAN_ID_TO_TIER[String(plan_id || "").trim().toUpperCase()] || null;
+}
+
+// -------------------- Plan rules --------------------
+
+function planRules(plan_code) {
+  const rules = {
+    "MDHIN-T1": {
+      plan_name: "RxDirectCare Tier 1",
+      tier: "T1",
+      totals: { VISIT: 4, LAB: 0, PGX: 0, HEARING: 0 }
+    },
+    "MDHIN-T1E": {
+      plan_name: "RxDirectCare Tier 1 Enhanced",
+      tier: "T1E",
+      totals: { VISIT: 6, LAB: 4, PGX: 1, HEARING: 0 }
+    },
+    "MDHIN-T2": {
+      plan_name: "RxDirectCare Tier 2",
+      tier: "T2",
+      totals: { VISIT: 6, LAB: 4, PGX: 0, HEARING: 1 }
+    },
+    "MDHIN-T2E": {
+      plan_name: "RxDirectCare Tier 2 Enhanced",
+      tier: "T2E",
+      totals: { VISIT: 6, LAB: 4, PGX: 1, HEARING: 1 }
+    }
+  };
+
+  return rules[String(plan_code || "").trim().toUpperCase()] || null;
+}
+
+function labelFor(t) {
+  switch (t) {
+    case "VISIT": return "Visits";
+    case "LAB": return "Lab / POCT";
+    case "PGX": return "PGx";
+    case "HEARING": return "Hearing";
+    default: return t;
+  }
+}
+
+function normalizeHoldType(v) {
+  const s = String(v || "").trim().toUpperCase();
+  if (!s) return null;
+  if (s === "VISIT" || s === "VISITS") return "VISIT";
+  if (s === "LAB" || s === "POCT" || s === "LAB/POCT" || s === "LAB / POCT") return "LAB";
+  if (s === "PGX" || s === "PHARMACOGENOMICS") return "PGX";
+  if (s === "HEARING") return "HEARING";
+  return null;
+}
+
+// -------------------- Care Plans (DB-backed) --------------------
+// Source: public.care_plan_activity_service_map
+// Columns per your schema: snomed_code, activity_display, ...
+
+async function getCarePlansFromDB(env) {
+  const res = await supabaseSelectSafe(env, "care_plan_activity_service_map", {
+    select: "snomed_code,activity_display",
+    order: "activity_display.asc",
+    limit: 5000,
+  });
+
+  if (!res.ok) {
+    throw new Error(`Supabase select failed (care_plan_activity_service_map): ${res.status} ${res.text}`);
+  }
+
+  const map = new Map(); // code -> label
+  for (const r of res.data || []) {
+    const code = String(r.snomed_code || "").trim();
+    if (!code) continue;
+    const label = String(r.activity_display || "").trim() || code;
+    if (!map.has(code)) map.set(code, label);
+  }
+
+  const rows = Array.from(map.entries())
+    .map(([code, label]) => ({ code, label }))
+    .sort((a, b) => (a.label || "").localeCompare(b.label || "", "en", { sensitivity: "base" }));
+
+  return [{ code: "", label: "None / Not set" }, ...rows];
+}
+
+// -------------------- Member Care Plans (for /check response) --------------------
+// NOTE: this worker uses members.care_plan_code (single code). If you later move to an array,
+// update here to read members.care_plans_json etc.
+async function getMemberCarePlans(env, member_id) {
+  // ✅ Pull care_plan_data first (multi), fallback to care_plan_code (single)
+  const memRes = await supabaseSelectSafe(env, "members", {
+    select: "care_plan_data,care_plan_code",
+    filters: [["member_id", "eq", member_id]],
+    limit: 1,
+  });
+
+  const row = (memRes.ok && memRes.data?.[0]) ? memRes.data[0] : null;
+  if (!row) return [];
+
+  // 1) ✅ MULTI care plans from jsonb
+  const fromJson = normalizeCarePlansFromMember(row); // uses your helper you already added
+  if (fromJson.length) {
+    // UI is happy with {code,label}; snomed is a bonus
+    return fromJson.map(cp => ({ code: cp.code || cp.snomed || "", label: cp.label || null, snomed: cp.snomed || null }));
+  }
+
+  // 2) Fallback to legacy single care_plan_code
+  const code = row.care_plan_code ? String(row.care_plan_code).trim() : "";
+  if (!code) return [];
+
+  const cpRes = await supabaseSelectSafe(env, "care_plan_activity_service_map", {
+    select: "snomed_code,activity_display",
+    filters: [["snomed_code", "eq", code]],
+    limit: 1,
+  });
+
+  if (cpRes.ok && cpRes.data?.[0]) {
+    return [{ code, label: String(cpRes.data[0].activity_display || code), snomed: code }];
+  }
+
+  return [{ code, label: null, snomed: code }];
+}
+
+
+// -------------------- Handlers --------------------
+
+async function handleEligibilityCheck(env, member_id) {
+   const m = await getMember(env, member_id);
+  if (!m) return { status: "ineligible", http_status: 404, message: "Member not found" };
+
+  const st = String(m.status || "ACTIVE").trim().toUpperCase();
+if (st && st !== "ACTIVE") {
+  return {
+    status: "ineligible",
+    http_status: 403,
+    message: `Member status is ${st}`
+  };
+}
+
+const fullName =
+  (m.member_name && String(m.member_name).trim())
+    ? String(m.member_name).trim()
+    : [m.first_name, m.last_name].filter(Boolean).join(" ").trim()
+      || "Test Member";
+
+  const care_plans = await getMemberCarePlans(env, member_id);
+
+  const benefit_year = new Date().getUTCFullYear();
+const resolvedPlanCode =
+  m.plan_code ||
+  m.tier ||                    // <-- move this up
+  planCodeFromPlanId(m.plan_id) ||
+  m.plan_id || null;
+
+const rules = planRules(resolvedPlanCode) || {
+  plan_name: m.plan_name || "Unknown Plan",
+  tier: null,
+  totals: { VISIT: 0, LAB: 0, PGX: 0, HEARING: 0 }
+};
+
+  const usedMap = await getUsedCounts(env, member_id, benefit_year);
+  const holdMap = await getActiveHoldCountsSchemaSafe(env, member_id);
+
+  const benefits = ["VISIT", "LAB", "PGX", "HEARING"].map((t) => {
+    const total = Number(rules.totals[t] || 0);
+    const used = Number(usedMap[t] || 0);
+    const holds = Number(holdMap[t] || 0);
+
+    if (total <= 0) {
+      return { service_code: t, label: labelFor(t), included: false, total: 0, used, holds, available: null };
+    }
+
+    return {
+      service_code: t,
+      label: labelFor(t),
+      included: true,
+      total,
+      used,
+      holds,
+      available: Math.max(0, total - used - holds),
+    };
+  });
+
+  return {
+    status: "eligible",
+    http_status: 200,
+    message: "Eligible",
+
+    member_name: fullName,
+    name: fullName,
+    display_name: fullName,
+
+    care_plans,
+
+    benefit_year,
+    effective: m.effective_date,
+    term: m.term_date,
+
+    member: {
+      member_id: m.member_id,
+      member_name: fullName,
+      plan_name: rules.plan_name,
+      plan_code: m.plan_code,
+      tier: rules.tier,
+      benefit_year,
+      effective_date: m.effective_date,
+      term_date: m.term_date,
+      care_plans,
+    },
+
+    benefits,
+  };
+}
+
+async function handleGetHolds(env, member_id, include_expired) {
+  const rows = await getHoldsRowsSchemaSafe(env, member_id);
+  const now = new Date();
+
+  const holds = (rows || [])
+    .map((r) => {
+      const is_expired = isHoldExpired(r, now);
+      const is_active = isHoldActiveSchemaSafe(r, now);
+      const ht = String(r.hold_type || "").toUpperCase();
+
+      return {
+        id: r.id,
+        reference_id: r.id,
+        member_id: r.member_id,
+        hold_type: ht,
+        type_label: labelFor(ht),
+        status: r.status,
+        created_at: r.created_at,
+        expires_at: r.expires_at,
+        is_active,
+        is_expired,
+      };
+    })
+    .filter((h) => (include_expired ? true : !h.is_expired));
+
+  return { member_id, holds, count: holds.length };
+}
+
+async function handleGetEncounter(env, id) {
+  const attempts = [
+    "id,member_id,hold_type,status,allowed_amount,ncpdp_txn_id,submitter,transaction,created_at,used_at,note,care_plan_code,care_plan_label",
+    "id,member_id,hold_type,status,allowed_amount,ncpdp_txn_id,submitter,transaction,created_at,used_at,note",
+    "id,member_id,hold_type,status,allowed_amount,ncpdp_txn_id,submitter,transaction,created_at,used_at",
+    "id,member_id,hold_type,status,created_at,used_at",
+  ];
+
+  let row = null;
+  for (const sel of attempts) {
+    const res = await supabaseSelectSafe(env, "eligibility_holds", {
+      select: sel,
+      filters: [["id", "eq", id]],
+      limit: 1,
+    });
+    if (res.ok) { row = res.data?.[0] || null; break; }
+  }
+
+  if (!row) return { status: "error", http_status: 404, message: "Encounter not found" };
+
+  const holdType = String(row.hold_type || "").toUpperCase();
+  const care_plan =
+    (row.care_plan_code || row.care_plan_label)
+      ? { code: row.care_plan_code || null, label: row.care_plan_label || null }
+      : null;
+
+  return {
+    status: "ok",
+    http_status: 200,
+    encounter: {
+      id: row.id,
+      eligibility_confirmation_id: row.id,
+      reference_id: row.id,
+      member_id: row.member_id,
+      service_code: holdType,
+      hold_type: holdType,
+      status: row.status || null,
+      adjudication: String(row.status || "").toLowerCase() === "used" ? "PAID" : null,
+      allowed_amount: row.allowed_amount ?? allowedAmountFor(holdType),
+      ncpdp_txn_id: row.ncpdp_txn_id || null,
+      submitter: row.submitter || null,
+      transaction: row.transaction || null,
+      created_at: row.created_at || null,
+      committed_at: row.used_at || null,
+      note: row.note || null,
+      care_plan,
+    },
+  };
+}
+
+// -------------------- BIN submitter / transaction extraction --------------------
+
+function extractBinMeta(parsed = {}) {
+  const tx = pick(parsed, ["transaction", "tx", "bin_tx", "ncpdp"]);
+  const submitter = pick(parsed, ["submitter", "provider", "pharmacy", "sender"]);
+  const ncpdp_txn_id =
+    (tx && pick(tx, ["ncpdp_txn_id", "txn_id", "transaction_id", "id"])) ||
+    pick(parsed, ["ncpdp_txn_id", "txn_id", "transaction_id"]);
+
+  const out = {
+    transaction: {
+      ncpdp_txn_id: ncpdp_txn_id ? String(ncpdp_txn_id).trim() : null,
+      submitted_at_utc: (tx && pick(tx, ["submitted_at_utc", "submitted_at", "timestamp_utc"])) ||
+        pick(parsed, ["submitted_at_utc", "timestamp_utc"]) || null,
+    },
+    submitter: {
+      pharmacy_npi: submitter ? pick(submitter, ["pharmacy_npi", "pay_to_npi", "payToNpi"]) : pick(parsed, ["pharmacy_npi"]),
+      pharmacy_ncpdp_id: submitter ? pick(submitter, ["pharmacy_ncpdp_id", "pharmacyNcpdpId", "ncpdp_id"]) : pick(parsed, ["pharmacy_ncpdp_id"]),
+      provider_npi: submitter ? pick(submitter, ["provider_npi", "rendering_npi", "renderingNpi"]) : pick(parsed, ["provider_npi"]),
+      store_id: submitter ? pick(submitter, ["store_id", "storeId", "location_id", "locationId"]) : pick(parsed, ["store_id"]),
+      submitted_user: submitter ? pick(submitter, ["user", "username", "submitted_user", "submittedUser"]) : pick(parsed, ["submitted_user"]),
+    },
+  };
+
+  for (const k of ["pharmacy_npi", "pharmacy_ncpdp_id", "provider_npi", "store_id", "submitted_user"]) {
+    if (out.submitter[k] != null) out.submitter[k] = String(out.submitter[k]).trim();
+  }
+
+  return out;
+}
+
+function allowedAmountFor(hold_type) {
+  const t = String(hold_type || "").toUpperCase();
+  if (t === "VISIT") return 40;
+  if (t === "LAB") return 15;
+  if (t === "PGX") return 0;
+  if (t === "HEARING") return 0;
+  return 0;
+}
+
+async function handlePlaceHold(request, env, member_id, hold_type, parsed = {}) {
+  const check = await handleEligibilityCheck(env, member_id);
+  if (check.status !== "eligible") {
+    return { status: "error", http_status: 409, message: check.message || "Not eligible" };
+  }
+
+  const benefit = (check.benefits || []).find((b) => b.service_code === hold_type);
+  if (!benefit || !benefit.included) return { status: "error", http_status: 409, message: `${hold_type} not included` };
+  if ((benefit.available ?? 0) <= 0) return { status: "error", http_status: 409, message: `No remaining availability for ${hold_type}` };
+
+  const expires_at = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+  const meta = extractBinMeta(parsed);
+  const ncpdp_txn_id = meta.transaction?.ncpdp_txn_id || null;
+
+  // Idempotency by NCPDP txn
+  if (ncpdp_txn_id) {
+    const existingRes = await supabaseSelectSafe(env, "eligibility_holds", {
+      select: "id,member_id,hold_type,status,expires_at,used_at,released_at,ncpdp_txn_id,allowed_amount,submitter,transaction",
+      filters: [["ncpdp_txn_id", "eq", ncpdp_txn_id]],
+      limit: 1,
+    });
+
+    const existing = (existingRes.ok && existingRes.data?.[0]) ? existingRes.data[0] : null;
+
+    if (existing) {
+      if (String(existing.member_id) === String(member_id) &&
+          String(existing.hold_type).toUpperCase() === String(hold_type).toUpperCase()) {
+        const alreadyCommitted = String(existing.status || "").toLowerCase() === "used";
+        return {
+          ok: true,
+          status: alreadyCommitted ? "PAYABLE" : "HELD",
+          adjudication: alreadyCommitted ? "PAID" : null,
+          http_status: 200,
+          message: alreadyCommitted ? "Duplicate transaction - previously approved" : "Duplicate transaction - hold already exists",
+          eligibility_confirmation_id: existing.id,
+          reference_id: existing.id,
+          ncpdp_txn_id: existing.ncpdp_txn_id || ncpdp_txn_id,
+          allowed_amount: existing.allowed_amount ?? allowedAmountFor(hold_type),
+          submitter: existing.submitter || meta.submitter,
+          transaction: existing.transaction || meta.transaction,
+          expires_at: existing.expires_at || expires_at,
+        };
+      }
+      return {
+        ok: false,
+        status: "REJECT",
+        reject_code: "DUPLICATE_TXN",
+        http_status: 409,
+        message: "Transaction already committed",
+        eligibility_confirmation_id: existing.id,
+      };
+    }
+  }
+
+// 🔒 BROWSER holds MUST be attributed
+const authResult = await getSessionUserOr401(request, env);
+if (authResult instanceof Response) return authResult;
+if (authResult.error) return authResult.error;
+
+const user = authResult.user;
+
+if (!user?.id || !user?.username) {
+  return jsonError(401, "Must be signed in to create a BROWSER hold.");
+}
+
+const createdByText = String(user.id);
+const submittedUser = String(user.username);
+
+const submitter = {
+  ...(meta.submitter && typeof meta.submitter === "object" ? meta.submitter : {}),
+  submitted_user: submittedUser,
+};
+
+const inserted = await supabaseInsert(env, "eligibility_holds", [{
+  member_id,
+  hold_type,
+  status: "open",
+  expires_at,
+  ncpdp_txn_id: ncpdp_txn_id || null,
+  allowed_amount: allowedAmountFor(hold_type),
+  hold_source: "BROWSER",
+  created_by: createdByText,      // ✅ TEXT UUID
+  provider_id: submittedUser,     // ✅ pharmacy login
+  submitter,                      // ✅ includes submitted_user
+  transaction: meta.transaction,
+}]);
+
+
+  const created = inserted?.[0];
+// ✅ belt-and-suspenders: if anything ever bypasses identity, stamp it now
+if (created?.id && (!created.created_by || !created.provider_id)) {
+  await supabaseUpdate(
+    env,
+    "eligibility_holds",
+    {
+      created_by: createdByText,
+      provider_id: submittedUser,
+      submitter,
+    },
+    { id: created.id }
+  );
+
+  // keep response consistent
+  created.created_by = createdByText;
+  created.provider_id = submittedUser;
+  created.submitter = submitter;
+}
+
+  return {
+    ok: true,
+    status: "HELD",
+    http_status: 200,
+    message: null,
+    eligibility_confirmation_id: created?.id || null,
+    reference_id: created?.id || null,
+    ncpdp_txn_id: ncpdp_txn_id || null,
+    allowed_amount: allowedAmountFor(hold_type),
+    submitter: submitter,
+    transaction: meta.transaction,
+    expires_at: created?.expires_at || expires_at,
+  };
+}
+
+// -------------------- Commit (consume) hold --------------------
+
+async function handleCommitHold(env, id, parsed = {}, sessionUser = null) {
+  const nowIso = new Date().toISOString();
+
+  const note = pick(parsed, ["note", "notes", "encounter_note", "encounterNotes", "encounter_notes"]) || null;
+
+  const care_plan_code =
+    pick(parsed, ["care_plan_code", "carePlanCode", "care_plan"]) || null;
+
+  const care_plan_label =
+    pick(parsed, ["care_plan_label", "carePlanLabel"]) || null;
+
+  // 1) Fetch hold
+  const holdRes = await supabaseSelectSafe(env, "eligibility_holds", {
+      select: "id,member_id,hold_type,status,allowed_amount,ncpdp_txn_id,submitter,hold_source,eligibility_source,transaction,used_at,released_at",
+    filters: [["id", "eq", id]],
+    limit: 1,
+  });
+
+  if (!holdRes.ok || !holdRes.data || holdRes.data.length === 0) {
+    return { status: "error", http_status: 409, message: "Confirmation not found" };
+  }
+
+  const hold = holdRes.data[0];
+
+  // idempotent: already used
+  if (String(hold.status || "").toLowerCase() === "used") {
+    return {
+      ok: true,
+      status: "PAYABLE",
+      adjudication: "PAID",
+      http_status: 200,
+      message: "Payable - benefit committed",
+      eligibility_confirmation_id: hold.id,
+      ncpdp_txn_id: hold.ncpdp_txn_id || null,
+      allowed_amount: hold.allowed_amount ?? allowedAmountFor(hold.hold_type),
+      submitter: hold.submitter || null,
+      transaction: hold.transaction || null,
+      note: note || null,
+      care_plan: (care_plan_code || care_plan_label)
+        ? { code: care_plan_code || null, label: care_plan_label || null }
+        : null,
+      committed_at: hold.used_at || nowIso,
+    };
+  }
+
+  // 2) Map hold_type -> member counter column
+  const ht = String(hold.hold_type || "").toUpperCase();
+  const column =
+    ht === "VISIT"   ? "used_visits"  :
+    ht === "LAB"     ? "used_lab"     :
+    ht === "PGX"     ? "used_pgx"     :
+    ht === "HEARING" ? "used_hearing" :
+    null;
+
+  if (!column) throw new Error(`Unknown hold_type: ${hold.hold_type}`);
+
+  // 3) Increment member counter (RPC)
+  const rpc = await supabaseRpcSafe(env, "increment_member_counter", {
+    p_member_id: hold.member_id,
+    p_column: column,
+  });
+  if (!rpc.ok) {
+    throw new Error(`RPC increment_member_counter failed: ${rpc.status} ${rpc.text}`);
+  }
+
+  // 4) Mark hold used (+ store note/care_plan IF the columns exist)
+let patch = { status: "used", used_at: nowIso };
+if (note) patch.note = note;
+if (care_plan_code || care_plan_label) {
+  patch.care_plan_code = care_plan_code || null;
+  patch.care_plan_label = care_plan_label || null;
+}
+
+let upd = await supabaseUpdateSafe(env, "eligibility_holds", { id }, patch);
+
+// If schema doesn't have note/care_plan columns, retry without them
+if (!upd.ok && String(upd.text || "").includes("PGRST204")) {
+  // Remove optional columns and retry
+  patch = { status: "used", used_at: nowIso };
+  upd = await supabaseUpdateSafe(env, "eligibility_holds", { id }, patch);
+}
+
+if (!upd.ok) {
+  throw new Error(`Supabase update failed (eligibility_holds): ${upd.status} ${upd.text}`);
+}
+
+
+  // 5) Create encounter row (optional; don’t fail commit if encounter insert fails)
+  try {
+ const user_id = sessionUser?.id || env.BIN_SYSTEM_USER_ID || null;
+
+const hasBrowserProviderFields = !!pick(parsed, [
+  "provider_id",
+  "providerId",
+  "provider_id_free_text",
+  "providerIdFreeText",
+  "provider_id_freeText",
+  "rendering_provider",
+  "renderingProvider",
+]);
+
+const isBrowser =
+  hasBrowserProviderFields ||
+  String(hold.hold_source || "").toUpperCase() === "BROWSER" ||
+  String(hold.eligibility_source || "").toUpperCase() === "BROWSER";
+ 
+const submitter = hold.submitter || {};
+console.log("COMMIT parsed keys:", Object.keys(parsed || {}));
+console.log("COMMIT parsed sample:", {
+  provider_id: parsed?.provider_id,
+  providerId: parsed?.providerId,
+  provider: parsed?.provider,
+  rendering_provider: parsed?.rendering_provider,
+  renderingProvider: parsed?.renderingProvider,
+});
+
+// For BROWSER holds: only set provider_id if explicitly provided (else NULL)
+// For BIN holds: derive from submitter fields (else NULL)
+const provider_id = isBrowser
+  ? (
+      pick(parsed, [
+        "provider_id",
+        "providerId",
+        "provider_id_free_text",
+        "providerIdFreeText",
+        "provider_id_freeText",
+      ]) || null
+    )
+  : (
+      submitter.pharmacy_npi ||
+      submitter.pharmacy_ncpdp_id ||
+      submitter.provider_npi ||
+      submitter.store_id ||
+      null
+    );
+
+
+    const member = await getMember(env, hold.member_id);
+
+    const patient_name =
+      pick(parsed, ["patient_name", "patientName"]) ||
+      (member?.first_name || member?.last_name
+        ? [member.first_name, member.last_name].filter(Boolean).join(" ").trim()
+        : member?.member_name || null);
+
+    const payer_name =
+      pick(parsed, ["payer_name", "payerName"]) ||
+      (planRules(member?.plan_code)?.plan_name || member?.plan_name || "MDHIN");
+
+    const date_of_service =
+      pick(parsed, ["date_of_service", "dateOfService", "dos"]) ||
+      new Date().toISOString().slice(0, 10);
+
+    const unit_charge = Number(hold.allowed_amount ?? allowedAmountFor(hold.hold_type) ?? 0);
+    const units = Number(pick(parsed, ["units"]) || 1);
+    const total_charge = Number((unit_charge * units).toFixed(2));
+
+    const care_plan_json =
+      (care_plan_code || care_plan_label)
+        ? { code: care_plan_code || null, label: care_plan_label || null }
+        : null;
+
+    const care_plan_free_text =
+      pick(parsed, ["care_plan_free_text", "carePlanFreeText", "care_plan_text", "carePlanText"]) || null;
+
+    const encounter_notes =
+      pick(parsed, ["encounter_notes", "encounterNotes", "note", "notes"]) || null;
+
+    const rendering_provider = isBrowser
+  ? (pick(parsed, ["rendering_provider", "renderingProvider"]) || null)
+  : (pick(parsed, ["rendering_provider", "renderingProvider"]) || provider_id);
+    const procedure_code = pick(parsed, ["procedure_code", "procedureCode"]) || null;
+const diagnosis_code = pick(parsed, ["diagnosis_code", "diagnosisCode"]) || "Z00.00";
+const pos = pick(parsed, ["pos"]) || "01";
+
+// Guardrail: never store BIN/BIN_UNKNOWN/UUID as provider_id for BROWSER encounters
+const provider_id_safe =
+  isBrowser &&
+  (
+    provider_id === "BIN" ||
+    provider_id === "BIN_UNKNOWN" ||
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(provider_id))
+  )
+    ? null
+    : provider_id;
+
+
+    await supabaseInsert(env, "encounters", [{
+      member_id: String(hold.member_id),
+      hold_id: hold.id,
+      eligibility_reference_id: String(hold.id),
+      patient_name,
+      payer_name,
+      service_code: String(hold.hold_type || "").toUpperCase(),
+      date_of_service,
+      provider_id: provider_id_safe,
+      rendering_provider,
+      procedure_code,
+      diagnosis_code,
+      units,
+      pos,
+      unit_charge,
+      total_charge,
+      care_plan_json,
+      care_plan_free_text,
+      encounter_notes,
+      created_by: user_id,
+      user_id,
+    }]);
+  } catch (e) {
+    // don’t block commit
+    console.log("encounter insert failed (non-fatal):", e?.message || String(e));
+  }
+
+  return {
+    ok: true,
+    status: "PAYABLE",
+    adjudication: "PAID",
+    http_status: 200,
+    message: "Payable - benefit committed",
+    eligibility_confirmation_id: hold.id,
+    ncpdp_txn_id: hold.ncpdp_txn_id || null,
+    allowed_amount: hold.allowed_amount ?? allowedAmountFor(hold.hold_type),
+    submitter: hold.submitter || null,
+    transaction: hold.transaction || null,
+    committed_at: nowIso,
+  };
+}
+
+// -------------------- Release / Reverse hold --------------------
+
+async function handleReleaseHold(env, id) {
+  const nowIso = new Date().toISOString();
+
+  const holdRes = await supabaseSelectSafe(env, "eligibility_holds", {
+    select: "id,member_id,hold_type,status,allowed_amount,ncpdp_txn_id,submitter,transaction,used_at,released_at",
+    filters: [["id", "eq", id]],
+    limit: 1,
+  });
+
+  if (!holdRes.ok || !holdRes.data || holdRes.data.length === 0) {
+    return { ok: false, status: "REJECT", reject_code: "NOT_FOUND", http_status: 409, message: "Confirmation not found" };
+  }
+
+  const hold = holdRes.data[0];
+  const currentStatus = String(hold.status || "").toLowerCase();
+
+  // idempotent: already reversed/released
+  if (currentStatus === "released" || currentStatus === "reversed") {
+    return {
+      ok: true,
+      status: "REVERSED",
+      http_status: 200,
+      eligibility_confirmation_id: hold.id,
+      ncpdp_txn_id: hold.ncpdp_txn_id || null,
+    };
+  }
+
+  // If USED, attempt to decrement member counter (optional RPC)
+  if (currentStatus === "used") {
+    const ht = String(hold.hold_type || "").toUpperCase();
+    const column =
+      ht === "VISIT"   ? "used_visits"  :
+      ht === "LAB"     ? "used_lab"     :
+      ht === "PGX"     ? "used_pgx"     :
+      ht === "HEARING" ? "used_hearing" :
+      null;
+
+    if (column) {
+      const rpc = await supabaseRpcSafe(env, "decrement_member_counter", {
+        p_member_id: hold.member_id,
+        p_column: column,
+      });
+      // Do not fail reversal if missing
+      if (!rpc.ok) {
+        console.log("decrement_member_counter failed (non-fatal):", rpc.status, rpc.text);
+      }
+    }
+  }
+
+  const upd = await supabaseUpdateSafe(env, "eligibility_holds", { id }, {
+    status: "reversed",
+    released_at: nowIso,
+  });
+
+  if (!upd.ok) throw new Error(`Supabase update failed (eligibility_holds): ${upd.status} ${upd.text}`);
+
+  return {
+    ok: true,
+    status: "REVERSED",
+    http_status: 200,
+    eligibility_confirmation_id: hold.id,
+    ncpdp_txn_id: hold.ncpdp_txn_id || null,
+  };
+}
+
+// -------------------- Schema-safe holds logic --------------------
+
+async function getActiveHoldCountsSchemaSafe(env, member_id) {
+  const nowIso = new Date().toISOString();
+  const baseFilters = [
+    ["member_id", "eq", member_id],
+    ["status", "eq", "open"],
+    ["expires_at", "gt", nowIso],
+  ];
+
+  const attempts = [
+    [...baseFilters, ["released_at", "is", "null"], ["used_at", "is", "null"]],
+    [...baseFilters, ["used_at", "is", "null"]],
+    [...baseFilters, ["released_at", "is", "null"]],
+  ];
+
+  let rows = null;
+  for (const filters of attempts) {
+    const res = await supabaseSelectSafe(env, "eligibility_holds", {
+      select: "hold_type",
+      filters,
+      limit: 1000,
+    });
+    if (res.ok) { rows = res.data; break; }
+  }
+
+  const counts = { VISIT: 0, LAB: 0, PGX: 0, HEARING: 0 };
+  for (const r of rows || []) {
+    const t = String(r.hold_type || "").toUpperCase();
+    if (counts[t] === undefined) continue;
+    counts[t] += 1;
+  }
+  return counts;
+}
+
+async function getHoldsRowsSchemaSafe(env, member_id) {
+  const attempts = [
+    "id,member_id,hold_type,status,created_at,expires_at,used_at,released_at",
+    "id,member_id,hold_type,status,created_at,expires_at,used_at",
+    "id,member_id,hold_type,status,created_at,expires_at,released_at",
+    "id,member_id,hold_type,status,created_at,expires_at",
+  ];
+
+  for (const sel of attempts) {
+    const res = await supabaseSelectSafe(env, "eligibility_holds", {
+      select: sel,
+      filters: [["member_id", "eq", member_id]],
+      order: "created_at.desc",
+      limit: 500,
+    });
+    if (res.ok) {
+      return (res.data || []).map((r) => ({
+        id: r.id,
+        member_id: r.member_id,
+        hold_type: r.hold_type,
+        status: r.status,
+        created_at: r.created_at,
+        expires_at: r.expires_at,
+        used_at: r.used_at ?? null,
+        released_at: r.released_at ?? null,
+      }));
+    }
+  }
+
+  throw new Error("Supabase select failed (eligibility_holds): unable to match schema");
+}
+
+function isHoldExpired(r, now) {
+  const status = String(r.status || "").toLowerCase();
+  const exp = r.expires_at ? new Date(r.expires_at) : null;
+  if (status === "expired") return true;
+  if (exp && exp.getTime() <= now.getTime()) return true;
+  return false;
+}
+
+function isHoldActiveSchemaSafe(r, now) {
+  const status = String(r.status || "").toLowerCase();
+  const exp = r.expires_at ? new Date(r.expires_at) : null;
+
+  if (status !== "open") return false;
+  if (r.released_at) return false;
+  if (r.used_at) return false;
+  if (exp && exp.getTime() <= now.getTime()) return false;
+
+  return true;
+}
+
+// -------------------- Members + used (schema-safe member name) --------------------
+
+function buildMemberIdFilters(member_id) {
+  const raw = String(member_id || "").trim();
+  const lower = raw.toLowerCase();
+  const upper = raw.toUpperCase();
+
+  return [
+    [["member_id", "eq", raw]],
+    [["member_id", "eq", lower]],
+    [["member_id", "eq", upper]],
+    [["member_id", "ilike", raw]],
+    [["member_id", "ilike", lower]],
+    [["member_id", "ilike", upper]],
+  ];
+}
+
+
+async function getMember(env, member_id) {
+  const attempts = [
+{ select: "member_id,status,member_name,first_name,last_name,plan_id,plan_name,plan_code,tier,effective_date,term_date" },
+{ select: "member_id,status,name,first_name,last_name,plan_id,plan_name,plan_code,tier,effective_date,term_date" },
+{ select: "member_id,status,full_name,first_name,last_name,plan_id,plan_name,plan_code,tier,effective_date,term_date" },
+{ select: "member_id,status,member_id,first_name,last_name,member_name,plan_id,plan_name,plan_code,tier,effective_date,term_date" },
+{ select: "member_id,status,plan_id,plan_name,plan_code,tier,effective_date,term_date" },
+  ];
+
+  const filterAttempts = buildMemberIdFilters(member_id);
+
+  for (const a of attempts) {
+    for (const filters of filterAttempts) {
+      const res = await supabaseSelectSafe(env, "members", {
+        select: a.select,
+        filters,
+        limit: 1,
+      });
+      if (!res.ok) continue;
+      const row = res.data?.[0];
+      if (!row) continue;
+
+      const mappedName =
+        [row.first_name, row.last_name].filter(Boolean).join(" ").trim() ||
+        row.member_name ||
+        row.name ||
+        row.full_name ||
+        null;
+
+return {
+  member_id: row.member_id ?? null,
+  status: row.status ?? null,          // <-- ADD THIS
+  first_name: row.first_name ?? null,
+  last_name: row.last_name ?? null,
+  member_name: mappedName,
+  plan_id: row.plan_id ?? null,        // <-- ADD THIS (you select it already)
+  plan_name: row.plan_name ?? null,
+  plan_code: row.plan_code ?? null,
+  tier: row.tier ?? null,
+  effective_date: row.effective_date ?? null,
+  term_date: row.term_date ?? null,
+};
+    }
+  }
+
+  return null;
+}
+// -------------------- Members + used (schema-safe member name) --------------------
+// IMPORTANT FIX: case-insensitive fallback if exact eq doesn't find the row.
+
+
+
+// ✅ your existing function starts here
+// Benefit-window usage from eligibility_holds (status=used)
+// VISIT/LAB: within effective_date → term_date
+// PGX/HEARING: lifetime (no window)
+async function getYearUsedCountsFromHolds(env, member_id, benefit_year) {
+  // Load member benefit window
+  const mem = await supabaseSelectSafe(env, "members", {
+    select: "effective_date,term_date",
+    filters: [["member_id", "eq", member_id]],
+    limit: 1,
+  });
+
+  // Default window: calendar year (fallback only)
+  let start = `${benefit_year}-01-01T00:00:00.000Z`;
+  let end   = `${Number(benefit_year) + 1}-01-01T00:00:00.000Z`;
+
+  if (mem.ok && mem.data?.[0]?.effective_date && mem.data?.[0]?.term_date) {
+    const eff  = String(mem.data[0].effective_date).slice(0, 10);
+    const term = String(mem.data[0].term_date).slice(0, 10);
+
+    start = `${eff}T00:00:00.000Z`;
+
+    // end = day after term_date at 00:00Z (exclusive end)
+    const d = new Date(`${term}T00:00:00.000Z`);
+    d.setUTCDate(d.getUTCDate() + 1);
+    end = d.toISOString();
+  }
+
+  // Pull all USED holds we can (schema-safe)
+  // We'll count VISIT/LAB by window using used_at if possible; else created_at
+  let rows = [];
+
+  // 1) Try used_at window
+  {
+    const res = await supabaseSelectSafe(env, "eligibility_holds", {
+      select: "hold_type,used_at",
+      filters: [
+        ["member_id", "eq", member_id],
+        ["status", "eq", "used"],
+        ["used_at", "gte", start],
+        ["used_at", "lt", end],
+      ],
+      limit: 5000,
+    });
+    if (res.ok) rows = res.data || [];
+  }
+
+  // 2) If that failed (missing used_at), try created_at window
+  if (!rows.length) {
+    const res = await supabaseSelectSafe(env, "eligibility_holds", {
+      select: "hold_type,created_at",
+      filters: [
+        ["member_id", "eq", member_id],
+        ["status", "eq", "used"],
+        ["created_at", "gte", start],
+        ["created_at", "lt", end],
+      ],
+      limit: 5000,
+    });
+    if (res.ok) rows = res.data || [];
+  }
+
+  // 3) Lifetime pulls for PGX/HEARING (no window)
+  const lifeRes = await supabaseSelectSafe(env, "eligibility_holds", {
+    select: "hold_type",
+    filters: [
+      ["member_id", "eq", member_id],
+      ["status", "eq", "used"],
+    ],
+    limit: 5000,
+  });
+  const lifeRows = lifeRes.ok ? (lifeRes.data || []) : [];
+
+  const out = { VISIT: 0, LAB: 0, PGX: 0, HEARING: 0 };
+
+  // VISIT/LAB from window rows
+  for (const r of rows) {
+    const t = String(r.hold_type || "").toUpperCase();
+    if (t === "VISIT") out.VISIT += 1;
+    if (t === "LAB") out.LAB += 1;
+  }
+
+  // PGX/HEARING lifetime from all used rows
+  for (const r of lifeRows) {
+    const t = String(r.hold_type || "").toUpperCase();
+    if (t === "PGX") out.PGX += 1;
+    if (t === "HEARING") out.HEARING += 1;
+  }
+
+  return out;
+}
+
+
+async function getUsedCounts(env, member_id, benefit_year) {
+  const counts = await getYearUsedCountsFromHolds(env, member_id, benefit_year);
+  return {
+    VISIT: Number(counts.VISIT || 0),
+    LAB: Number(counts.LAB || 0),
+    PGX: Number(counts.PGX || 0),
+    HEARING: Number(counts.HEARING || 0),
+  };
+}
+
+
+// -------------------- Supabase REST --------------------
+
+function supabaseHeaders(env) {
+  const key =
+    env.SUPABASE_SERVICE_ROLE_KEY ||
+    env.SUPABASE_ANON_KEY ||
+    env.SUPABASE_KEY ||
+    "";
+
+  const url = env.SUPABASE_URL || "";
+  if (!url) throw new Error("Missing env SUPABASE_URL");
+  if (!key) throw new Error("Missing SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_ANON_KEY / SUPABASE_KEY)");
+
+  return {
+    apikey: key,
+    Authorization: `Bearer ${key}`,
+    "Content-Type": "application/json",
+  };
+}
+
+async function supabaseSelect(env, table, { select, filters = [], order, limit }) {
+  const base = env.SUPABASE_URL.replace(/\/$/, "");
+  const u = new URL(`${base}/rest/v1/${table}`);
+  u.searchParams.set("select", select);
+  for (const [col, op, val] of filters) u.searchParams.set(col, `${op}.${val}`);
+  if (order) u.searchParams.set("order", order);
+  if (limit) u.searchParams.set("limit", String(limit));
+
+  const res = await fetch(u.toString(), { method: "GET", headers: supabaseHeaders(env) });
+  if (!res.ok) throw new Error(`Supabase select failed (${table}): ${res.status} ${await res.text()}`);
+  return await res.json();
+}
+
+async function supabaseSelectSafe(env, table, { select, filters = [], order, limit }) {
+  const base = env.SUPABASE_URL.replace(/\/$/, "");
+  const u = new URL(`${base}/rest/v1/${table}`);
+  u.searchParams.set("select", select);
+  for (const [col, op, val] of filters) u.searchParams.set(col, `${op}.${val}`);
+  if (order) u.searchParams.set("order", order);
+  if (limit) u.searchParams.set("limit", String(limit));
+
+  const res = await fetch(u.toString(), { method: "GET", headers: supabaseHeaders(env) });
+  const text = await res.text();
+  if (!res.ok) return { ok: false, status: res.status, text, data: null };
+
+  try { return { ok: true, status: res.status, text: null, data: JSON.parse(text) }; }
+  catch { return { ok: true, status: res.status, text: null, data: [] }; }
+}
+
+async function supabaseInsert(env, table, rows) {
+  const base = env.SUPABASE_URL.replace(/\/$/, "");
+  const res = await fetch(`${base}/rest/v1/${table}`, {
+    method: "POST",
+    headers: { ...supabaseHeaders(env), Prefer: "return=representation" },
+    body: JSON.stringify(rows),
+  });
+  if (!res.ok) throw new Error(`Supabase insert failed (${table}): ${res.status} ${await res.text()}`);
+  return await res.json();
+}
+
+async function supabaseUpdateSafe(env, table, keyObj, patch) {
+  const base = env.SUPABASE_URL.replace(/\/$/, "");
+  const u = new URL(`${base}/rest/v1/${table}`);
+  for (const [k, v] of Object.entries(keyObj)) u.searchParams.set(k, `eq.${v}`);
+
+  const res = await fetch(u.toString(), {
+    method: "PATCH",
+    headers: { ...supabaseHeaders(env), Prefer: "return=representation" },
+    body: JSON.stringify(patch),
+  });
+
+  const text = await res.text();
+  if (!res.ok) return { ok: false, status: res.status, text, data: null };
+
+  try { return { ok: true, status: res.status, text: null, data: JSON.parse(text) }; }
+  catch { return { ok: true, status: res.status, text: null, data: [] }; }
+}
+
+async function supabaseRpcSafe(env, fnName, args) {
+  const base = env.SUPABASE_URL.replace(/\/$/, "");
+  const url = `${base}/rest/v1/rpc/${fnName}`;
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: supabaseHeaders(env),
+    body: JSON.stringify(args || {}),
+  });
+
+  const text = await res.text();
+  if (!res.ok) return { ok: false, status: res.status, text, data: null };
+
+  try { return { ok: true, status: res.status, text: null, data: JSON.parse(text) }; }
+  catch { return { ok: true, status: res.status, text: null, data: text ? text : null }; }
+}
+
+// -------------------- Parsing helpers --------------------
+
+async function readParamsSmart(request, url) {
+  const out = {};
+  for (const [k, v] of url.searchParams.entries()) out[k] = v;
+
+  const ct = (request.headers.get("content-type") || "").toLowerCase();
+
+  if (ct.includes("application/json")) {
+    const body = await request.json();
+    merge(out, body);
+    merge(out, body?.payload);
+    merge(out, body?.data);
+    merge(out, body?.body);
+    return out;
+  }
+
+  const text = (await request.text().catch(() => "")).trim();
+  if (!text) return out;
+
+  if (text.startsWith("{") || text.startsWith("[")) {
+    const obj = JSON.parse(text);
+    merge(out, obj);
+    merge(out, obj?.payload);
+    merge(out, obj?.data);
+    merge(out, obj?.body);
+    return out;
+  }
+
+  if (text.includes("=")) {
+    const p = new URLSearchParams(text);
+    for (const [k, v] of p.entries()) out[k] = v;
+  }
+
+  return out;
+}
+
+function merge(dst, src) {
+  if (!src || typeof src !== "object") return;
+  for (const [k, v] of Object.entries(src)) {
+    if (v === undefined || v === null) continue;
+    if (typeof v === "string" && v.trim() === "") continue;
+    dst[k] = v;
+  }
+}
+
+function pick(obj, keys) {
+  if (!obj || typeof obj !== "object") return null;
+  for (const k of keys) {
+    const v = obj[k];
+    if (v !== undefined && v !== null && String(v).trim() !== "") return v;
+  }
+  return null;
+}
+function normalizeMemberStatus(v) {
+  const s = String(v || "").trim().toUpperCase();
+  if (s === "ACTIVE") return "ACTIVE";
+  if (s === "SUSPENDED") return "SUSPENDED";
+  if (s === "CANCELLED") return "CANCELLED";
+  if (s === "CANCELED") return "CANCELLED";
+  if (s === "SUSPEND") return "SUSPENDED";
+  if (s === "ACT") return "ACTIVE";
+  return null;
+}
+
+/* ===== STEP 1.5: ADD THIS FUNCTION ===== */
+function clampInt(v, min, max, fallback) {
+  const n = parseInt(String(v ?? ""), 10);
+  if (Number.isNaN(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+/* ===== END STEP 1.5 ===== */
+
+function normalizePath(p) {
+  if (!p) return "/";
+  p = p.replace(/\/{2,}/g, "/");
+  if (p.length > 1) p = p.replace(/\/+$/, "");
+  return p;
+}
+
+// -------------------- Response / CORS --------------------
+
+function cors(res) {
+  const h = new Headers(res.headers);
+  h.set("Access-Control-Allow-Origin", "*");
+  h.set("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  h.set("Access-Control-Allow-Headers", "Content-Type,Authorization,apikey");
+  return new Response(res.body, { status: res.status, headers: h });
+}
+
+function jsonOk(obj) {
+  return new Response(JSON.stringify(obj, null, 2), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function jsonErr(status, message) {
+  return new Response(JSON.stringify({ status: "error", http_status: status, message }, null, 2), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+// -------------------- Session auth (DB-backed; no Supabase Auth) --------------------
+// Authorization: Bearer <token>
+
+async function requireSessionAuth(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : auth.trim();
+
+  if (!token) return { res: jsonErr(401, "Missing session token"), user: null };
+
+  const nowIso = new Date().toISOString();
+
+  const ses = await supabaseSelectSafe(env, "app_sessions", {
+    select: "id,user_id,token,expires_at",
+    filters: [["token", "eq", token], ["expires_at", "gt", nowIso]],
+    limit: 1,
+  });
+
+  const session = (ses.ok && ses.data && ses.data[0]) ? ses.data[0] : null;
+  if (!session) return { res: jsonErr(401, "Invalid or expired session"), user: null };
+
+  const usr = await supabaseSelectSafe(env, "app_users", {
+    select: "id,username,display_name,role,is_active",
+    filters: [["id", "eq", session.user_id]],
+    limit: 1,
+  });
+
+  const user = (usr.ok && usr.data && usr.data[0]) ? usr.data[0] : null;
+  if (!user) return { res: jsonErr(401, "Session user not found"), user: null };
+  if (user.is_active === false) return { res: jsonErr(403, "User inactive"), user: null };
+
+  return {
+    res: null,
+    user: {
+      id: user.id,
+      username: user.username,
+      display_name: user.display_name || null,
+      role: user.role || "user",
+    },
+  };
+}
+
+// Alias helper for browser/session-authenticated routes
+async function getSessionUserOr401(request, env) {
+  const { res, user } = await requireSessionAuth(request, env);
+  if (res) return { error: res };
+  return { user };
+}
+// -------------------- Admin auth for member add/edit --------------------
+function requireAdminAuth(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.replace(/^Bearer\s+/i, "").trim();
+
+  if (!token) {
+    return jsonErr(401, "Unauthorized");
+  }
+
+  if (
+    token !== env.ADMIN_API_KEY &&
+    token !== env.PAYMENTS_API_KEY
+  ) {
+    return jsonErr(401, "Unauthorized");
+  }
+
+  return null;
+}
+
+
+function requireAdminOrPaymentsAuth(request, env) {
+  const adminKey = String(env.ADMIN_API_KEY || "").trim();
+  const paymentsKey = String(env.PAYMENTS_API_KEY || "").trim();
+
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+
+  if (!token) return jsonErr(401, "Unauthorized");
+
+  if (token === adminKey) return null;
+  if (token === paymentsKey) return null;
+
+  return jsonErr(401, "Unauthorized");
+}
+function normalizeMemberRow(row) {
+  const member_name =
+    (row?.member_name && String(row.member_name).trim())
+      ? String(row.member_name).trim()
+      : [row?.first_name, row?.last_name].filter(Boolean).join(" ").trim()
+        || "Test Member";
+
+  return {
+    ...row,
+    member_name,
+    name: row?.name ?? member_name,
+    display_name: row?.display_name ?? member_name,
+  };
+}
+// -------------------- GET member record (schema-safe) --------------------
+
+async function getMemberRecordSchemaSafe(env, member_id) {
+const attempts = [
+  // Full record (current members schema)
+  "member_id,status,first_name,last_name,dob,mobile,email,member_name,plan_id,plan_code,plan_name,tier,effective_date,term_date,care_plan_data,care_plan_display,care_plan_updated_at,last_payment_at,status_updated_at,status_reason,billing_period_start,billing_period_end,stripe_customer_id,stripe_subscription_id,last_invoice_id,grace_until,created_at",
+
+  // Medium
+  "member_id,status,first_name,last_name,dob,mobile,email,member_name,plan_id,plan_code,plan_name,tier,effective_date,term_date,care_plan_data,created_at",
+
+  // Minimal
+  "member_id,status,plan_id,plan_code,plan_name,tier,effective_date,term_date,created_at",
+
+  // Fallback
+  "member_id",
+];
+
+
+  const filterAttempts = buildMemberIdFilters(member_id);
+
+  for (const sel of attempts) {
+    for (const filters of filterAttempts) {
+      const res = await supabaseSelectSafe(env, "members", { select: sel, filters, limit: 1 });
+      if (res.ok && res.data?.[0]) return normalizeMemberRow(res.data[0]);
+    }
+  }
+  return null;
+}
+// ---------------- LIST member records (schema-safe) ----------------
+async function listMemberRecordsSchemaSafe(env, { status, q, limit }) {
+status = String(status || "").trim().toUpperCase();
+  // Minimal stable fields for reporting/export
+  const select = "member_id,member_name,email,plan_id,plan_code,plan_name,tier,status,created_at";
+
+  const filters = [];
+  if (status && ["ACTIVE", "SUSPENDED", "CANCELLED"].includes(status)) {
+    filters.push(["status", "eq", status]);
+  }
+
+  // NOTE: your worker uses supabaseSelectSafe (NOT supabaseSelect)
+  const res = await supabaseSelectSafe(env, "members", { select, filters, limit });
+
+  if (!res || !res.ok) return [];
+  const rows = Array.isArray(res.data) ? res.data : [];
+
+  // Optional client-side search
+  if (!q) return rows;
+  const qq = String(q || "").toLowerCase();
+
+  return rows.filter(r => {
+    const mid = String(r.member_id || "").toLowerCase();
+    const em  = String(r.email || "").toLowerCase();
+    const nm  = String(r.member_name || "").toLowerCase();
+    return mid.includes(qq) || em.includes(qq) || nm.includes(qq);
+  });
+}
+// -------------------- UPSERT member (schema-safe add/edit) --------------------
+
+async function handleUpsertMemberSchemaSafe(env, parsed) {
+  const member_id = String(pick(parsed, ["member_id", "memberId", "member"]) || "").trim();
+  if (!member_id) return { status: "error", http_status: 400, message: "member_id is required" };
+  // If member exists, allow partial updates (payments status changes)
+  const existing = await getMemberRecordSchemaSafe(env, member_id);
+// Normalize & validate status
+const status = normalizeMemberStatus(pick(parsed, ["status"]) || "ACTIVE");
+if (!status) {
+  return {
+    status: "error",
+    http_status: 400,
+    message: "status must be ACTIVE, SUSPENDED, or CANCELLED"
+  };
+}
+
+// Accept member_name directly; fallback to first/last if provided
+const member_name_in = pick(parsed, ["member_name", "memberName", "name"]) || null;
+const first_name = pick(parsed, ["first_name", "firstName"]) || null;
+const last_name  = pick(parsed, ["last_name", "lastName"]) || null;
+
+const member_name = String(
+  member_name_in ||
+  (first_name && last_name ? `${String(first_name).trim()} ${String(last_name).trim()}` : "") ||
+  ""
+).trim();
+
+// Require member_name only when creating a new member
+if (!member_name && !existing) {
+  return {
+    status: "error",
+    http_status: 400,
+    message: "member_name is required"
+  };
+}
+
+  const dob        = pick(parsed, ["dob", "DOB"]) || null;
+  const mobile     = pick(parsed, ["mobile", "phone"]) || null;
+  const email      = pick(parsed, ["email"]) || null;
+  const incoming_plan = pick(parsed, ["plan_id","planId","plan","plan_code","planCode"]) || null;
+// Final values (fallback to existing record for partial updates)
+const member_name_final = member_name || existing?.member_name || null;
+const email_final = (email && String(email).trim()) ? String(email).trim() : (existing?.email || null);
+const incoming_plan_final = incoming_plan || existing?.plan_id || null;
+// Require email only when creating a new member
+if ((!email_final || !String(email_final).trim()) && !existing) {
+  return { status: "error", http_status: 400, message: "email is required" };
+}
+
+// Require plan_id only when creating a new member
+if ((!incoming_plan_final || !String(incoming_plan_final).trim()) && !existing) {
+  return { status: "error", http_status: 400, message: "plan_id is required" };
+}
+
+// Canonical DB plan_id with dashes (MDHIN-T1, etc.)
+const plan_id = incoming_plan_final ? resolvePlanId(incoming_plan_final) : null;
+
+// Keep compatibility with existing worker logic that uses plan_code/tier
+const plan_code = plan_id ? (planCodeFromPlanId(plan_id) || null) : (pick(parsed, ["plan_code","planCode"]) || null);
+const tier      = plan_id ? (tierFromPlanId(plan_id) || null)      : (pick(parsed, ["tier"]) || null);
+
+const plan_name = pick(parsed, ["plan_name","planName"]) || null;
+
+  const effective_date = pick(parsed, ["effective_date", "effectiveDate", "start_date", "startDate"]) || null;
+  const term_date      = pick(parsed, ["term_date", "termDate", "end_date", "endDate"]) || null;
+
+  const notes = pick(parsed, ["notes", "admin_notes", "adminNotes"]) || null;
+// ✅ Care plan fields (admin upsert)
+const care_plan_data = parsed?.care_plan_data ?? null; // jsonb array/object
+const care_plan_code = pick(parsed, ["care_plan_code", "carePlanCode"]) || null;
+const care_plan_name = pick(parsed, ["care_plan_name", "carePlanName"]) || null;
+const care_plan_display = pick(parsed, ["care_plan_display", "carePlanDisplay"]) || null;
+const care_plan_status = pick(parsed, ["care_plan_status", "carePlanStatus"]) || null;
+const care_plan_effective_date = pick(parsed, ["care_plan_effective_date", "carePlanEffectiveDate"]) || null;
+
+  const nowIso = new Date().toISOString();
+  const payloads = [
+    stripUndef({
+member_id, status, member_name: member_name_final, first_name, last_name, dob, mobile, email: email_final,
+plan_id, plan_code, plan_name, tier, effective_date, term_date, notes,
+
+  // ✅ add these
+  care_plan_data,
+  care_plan_code,
+  care_plan_name,
+  care_plan_display,
+  care_plan_status,
+  care_plan_effective_date,
+
+  updated_at: nowIso
+}),
+
+    stripUndef({
+  member_id, status, member_name, first_name, last_name, dob, mobile, email,
+plan_id, plan_code, plan_name, tier, effective_date, term_date,
+
+  care_plan_data,
+  care_plan_code,
+  care_plan_name,
+  care_plan_display,
+  care_plan_status,
+  care_plan_effective_date,
+
+  updated_at: nowIso
+}),
+
+stripUndef({ member_id, status, member_name, first_name, last_name, dob, mobile, email, plan_id, plan_code, plan_name, tier, effective_date, term_date }),
+stripUndef({ member_id, status, member_name, first_name, last_name, dob, plan_id, plan_code, effective_date, term_date }),
+{ member_id, status, plan_id, plan_code, effective_date, term_date },
+{ member_id },
+
+];
+
+  let lastErr = null;
+  for (const row of payloads) {
+    const res = await supabaseUpsertSafe(env, "members", "member_id", row);
+    if (res.ok) return { status: "ok", http_status: 200, message: null, member_id };
+    lastErr = res;
+  }
+
+  return { status: "error", http_status: lastErr?.status || 500, message: lastErr?.text || "Upsert failed" };
+}
+
+function stripUndef(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v;
+  return out;
+}
+
+// -------------------- Supabase upsert (schema-safe) --------------------
+
+async function supabaseUpsertSafe(env, table, conflictKey, row) {
+  const base = String(env.SUPABASE_URL || "").replace(/\/$/, "");
+  if (!base) return { ok: false, status: 500, text: "Missing SUPABASE_URL", data: null };
+
+  const u =
+    `${base}/rest/v1/${encodeURIComponent(table)}` +
+    `?on_conflict=${encodeURIComponent(conflictKey)}`;
+
+  const res = await fetch(u, {
+    method: "POST",
+    headers: {
+      ...supabaseHeaders(env),
+      Prefer: "resolution=merge-duplicates,return=representation",
+    },
+    body: JSON.stringify(row),
+  });
+
+  const text = await res.text();
+  if (!res.ok) return { ok: false, status: res.status, text, data: null };
+
+   try {
+    return { ok: true, status: res.status, text: null, data: JSON.parse(text) };
+  } catch {
+    return { ok: true, status: res.status, text: null, data: [] };
+ }
+}
+}
